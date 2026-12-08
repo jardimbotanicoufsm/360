@@ -1,10 +1,72 @@
 [
-    { "name": "Jardim Sensorial", "path": "skyboxes/jardim-sensorial.jpg", "enabled": true },
-    { "name": "Área Principal", "path": "skyboxes/area-principal-uw.jpg", "enabled": true },
-    { "name": "Interior Prédio", "path": "skyboxes/interior.jpg", "enabled": true },
-    { "name": "Trilha Bambu", "path": "skyboxes/bambu.jpg", "enabled": true },
-    { "name": "Telhado Verde", "path": "skyboxes/telhado-verde.jpg", "enabled": true },
-    { "name": "Entrada", "path": "skyboxes/entrada.jpg", "enabled": true },
-    { "name": "Horta Mandala", "path": "skyboxes/horta-mandala.jpg", "enabled": true },
-    { "name": "Araucárias", "path": "skyboxes/araucaria.jpg", "enabled": true }
+    {
+        "name": "Jardim Sensorial",
+        "path": "skyboxes/jardim-sensorial.jpg",
+        "enabled": true,
+        "links": [
+            { "target": "Área Principal", "x": 0.9869, "y": 0.5377 }
+        ]
+    },
+    {
+        "name": "Área Principal",
+        "path": "skyboxes/area-principal-uw.jpg",
+        "enabled": true,
+        "links": [
+            { "target": "Jardim Sensorial", "x": 0.642, "y": 0.4754 },
+            { "target": "Interior Prédio", "x": 0.9208, "y": 0.4413 },
+            { "target": "Trilha Bambu", "x": 0.1139, "y": 0.4659 },
+						{ "target": "Horta Mandala", "x": 0.7572, "y": 0.4527 }
+        ]
+    },
+    {
+        "name": "Interior Prédio",
+        "path": "skyboxes/interior.jpg",
+        "enabled": true,
+        "links": [
+            { "target": "Área Principal", "x": 0.252, "y": 0.5135 },
+						{ "target": "Entrada", "x": 0.7461, "y": 0.5013 },
+						{ "target": "Telhado Verde", "x": 0.5308, "y": 0.029 }
+        ]
+    },
+    {
+        "name": "Trilha Bambu",
+        "path": "skyboxes/bambu.jpg",
+        "enabled": true,
+        "links": [
+            { "target": "Área Principal", "x": 0.8501, "y": 0.492 }
+        ]
+    },
+    {
+        "name": "Telhado Verde",
+        "path": "skyboxes/telhado-verde.jpg",
+        "enabled": true,
+        "links": [
+            { "target": "Interior Prédio", "x": 0.5013, "y": 0.969 }
+        ]
+    },
+    {
+        "name": "Entrada",
+        "path": "skyboxes/entrada.jpg",
+        "enabled": true,
+        "links": [
+            { "target": "Área Principal", "x": 0.4087, "y": 0.4751 }
+        ]
+    },
+    {
+        "name": "Horta Mandala",
+        "path": "skyboxes/horta-mandala.jpg",
+        "enabled": true,
+        "links": [
+            { "target": "Área Principal", "x": 0.144, "y": 0.4825 },
+						{ "target": "Araucárias", "x": 0.6387, "y": 0.5229 }
+        ]
+    },
+    {
+        "name": "Araucárias",
+        "path": "skyboxes/araucaria.jpg",
+        "enabled": true,
+        "links": [
+            { "target": "Horta Mandala", "x": 0.1551, "y": 0.5442 }
+        ]
+    }
 ]

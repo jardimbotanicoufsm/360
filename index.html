@@ -21,6 +21,11 @@
   <div id="panoramaContainer">
     <button id="backBtn">← Voltar</button>
     <button id="startButton">Ativar sensores</button>
+    <div id="viewerBanner" class="viewer-banner" hidden role="status" aria-live="polite">
+      <span id="viewerBannerText" class="viewer-banner-text"></span>
+      <button id="viewerBannerClose" class="viewer-banner-close" type="button" aria-label="Fechar aviso" hidden>&times;</button>
+    </div>
+    <div id="hotspotLayer"></div>
     <!-- O canvas do THREE.js será inserido aqui -->
   </div>
   <script type="module">
@@ -30,19 +35,77 @@
     // Elementos DOM
     const menu = document.getElementById('menu');
     const panoramaContainer = document.getElementById('panoramaContainer');
+    const hotspotLayer = document.getElementById('hotspotLayer');
     const panoramaSelect = document.getElementById('panoramaSelect');
     const visualizarBtn = document.getElementById('visualizarBtn');
     const backBtn = document.getElementById('backBtn');
     const startButton = document.getElementById('startButton');
     const imageLoadingSpinner = document.getElementById('imageLoadingSpinner');
+    const viewerBanner = document.getElementById('viewerBanner');
+    const viewerBannerText = document.getElementById('viewerBannerText');
+    const viewerBannerClose = document.getElementById('viewerBannerClose');
+
+    const SPHERE_RADIUS = 500;
+    const HOTSPOT_RADIUS = 450;
+    const SENSOR_WAIT_MS = 2000;
+    // Limita o FOV horizontal para reduzir a deformação nas laterais em telas largas.
+    // 95° é um bom equilíbrio; diminua para 90° se quiser menos distorção.
+    const HORIZONTAL_FOV = 95;
+    const DESKTOP_HINT_KEY = 'jbsm360.desktopHintDismissed';
+    const DESKTOP_HINT_TEXT = 'Arraste com o mouse para olhar em volta. No celular, os sensores de movimento são usados automaticamente.';
+    const FALLBACK_MESSAGES = {
+      permission: 'Permissão dos sensores negada. Arraste com o dedo para olhar em volta.',
+      unavailable: 'Sensores de movimento indisponíveis neste navegador. Arraste com o dedo para olhar em volta.',
+      insecure: 'Os sensores exigem uma conexão segura (HTTPS). Arraste com o dedo para olhar em volta.',
+      timeout: 'Não recebemos dados dos sensores. Arraste com o dedo para olhar em volta.'
+    };
 
     // Variáveis do THREE.js
-    let camera, scene, renderer, controls, sky, started = false;
+    let camera, scene, renderer, controls, sky, sphereGeometry, started = false;
     let currentPanoramaIdx = 0;
     let panoramas = [];
+    let hotspots = [];
+    let panoramaLoadToken = 0;
+    let expandedHotspot = null;
 
-    // Detectar iOS
-    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    // Controles de arrastar (mouse / toque)
+    let viewerEvents = null;
+    let sensorTimer = null;
+    let sensorAligned = false;
+    let dragYaw = 0;
+    let dragPitch = 0;
+    let dragStart = null;
+    let isDragging = false;
+
+    const _cameraSpace = new THREE.Vector3();
+    const _projected = new THREE.Vector3();
+
+    // Detectar tipo de aparelho
+    const isMobile = /Android|iPhone|iPad|iPod|Mobi|Windows Phone|IEMobile|Opera Mini/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) ||
+      (navigator.userAgentData && navigator.userAgentData.mobile === true);
+    const requiresSensorTap = isMobile &&
+      typeof window.DeviceOrientationEvent !== 'undefined' &&
+      typeof window.DeviceOrientationEvent.requestPermission === 'function';
+
+    let desktopHintDismissed = false;
+    try {
+      desktopHintDismissed = sessionStorage.getItem(DESKTOP_HINT_KEY) === '1';
+    } catch (err) {
+      // sessionStorage indisponível: mostra o aviso de novo
+    }
+
+    viewerBannerClose.addEventListener('click', function() {
+      if (viewerBanner.classList.contains('green')) {
+        desktopHintDismissed = true;
+        try {
+          sessionStorage.setItem(DESKTOP_HINT_KEY, '1');
+        } catch (err) {
+          // ignore
+        }
+      }
+      hideBanner();
+    });
 
     // Carregar panoramas do JSON e popular combobox
     fetch('panoramas.json')
@@ -63,10 +126,11 @@
       currentPanoramaIdx = parseInt(panoramaSelect.value, 10);
       menu.style.display = 'none';
       panoramaContainer.style.display = 'block';
-      if (isIOS && typeof DeviceOrientationEvent?.requestPermission === 'function') {
+      hideBanner();
+      if (requiresSensorTap) {
         startButton.style.display = 'block';
       } else {
-        startPanorama();
+        startPanorama({ useSensors: isMobile });
       }
     });
 
@@ -77,91 +141,465 @@
     });
 
     startButton.addEventListener('click', async () => {
+      startButton.style.display = 'none';
       try {
         const response = await DeviceOrientationEvent.requestPermission();
         if (response === 'granted') {
-          startButton.style.display = 'none';
-          startPanorama();
+          startPanorama({ useSensors: true });
         } else {
-          alert('Permissão negada pros sensores.');
+          startPanorama({ useSensors: false, fallbackReason: 'permission' });
         }
       } catch (err) {
         console.error(err);
+        startPanorama({ useSensors: false, fallbackReason: 'permission' });
       }
     });
 
-    function startPanorama() {
+    // Mantém o FOV horizontal constante e deixa o vertical variar com o aspecto
+    function getVerticalFov() {
+      const aspect = Math.max(0.1, window.innerWidth / window.innerHeight);
+      const verticalFov = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(HORIZONTAL_FOV) / 2) / aspect);
+      return THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(verticalFov), 35, 75);
+    }
+
+    function startPanorama(options) {
+      options = options || {};
       started = true;
+      sensorAligned = false;
+      isDragging = false;
+      dragStart = null;
+      dragYaw = Math.PI / 2; // começa olhando para o centro da imagem
+      dragPitch = 0;
+      clearTimeout(sensorTimer);
+      sensorTimer = null;
+      startButton.style.display = 'none';
+
+      if (controls) {
+        controls.dispose?.();
+        controls = null;
+      }
+
       // Mostrar spinner de imagem
       imageLoadingSpinner.style.display = 'flex';
+      imageLoadingSpinner.querySelector('.loading-text').textContent = 'Carregando panorama...';
 
       // Renderer
       renderer = new THREE.WebGLRenderer({ antialias: true });
       renderer.setSize(window.innerWidth, window.innerHeight);
       renderer.domElement.style.display = 'block';
+      renderer.domElement.style.touchAction = 'none';
       panoramaContainer.appendChild(renderer.domElement);
 
       // Scene
       scene = new THREE.Scene();
 
       // Camera
-      camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+      camera = new THREE.PerspectiveCamera(getVerticalFov(), window.innerWidth / window.innerHeight, 0.1, 1000);
       camera.position.set(0, 0, 0);
+      camera.rotation.set(dragPitch, dragYaw, 0, 'YXZ');
 
-      // Sky
-      const geometry = new THREE.SphereGeometry(500, 60, 40);
-      geometry.scale(-1, 1, 1);
+      // Esfera compartilhada entre os panoramas (invertida para ser vista por dentro)
+      sphereGeometry = new THREE.SphereGeometry(SPHERE_RADIUS, 60, 40);
+      sphereGeometry.scale(-1, 1, 1);
+
+      // Eventos de arrastar/toque e clique no céu
+      viewerEvents = new AbortController();
+      renderer.domElement.addEventListener('click', collapseHotspots, { signal: viewerEvents.signal });
+      renderer.domElement.addEventListener('pointerdown', onPointerDown, { signal: viewerEvents.signal });
+      renderer.domElement.addEventListener('pointermove', onPointerMove, { signal: viewerEvents.signal });
+      window.addEventListener('pointerup', onPointerUp, { signal: viewerEvents.signal });
+      window.addEventListener('pointercancel', onPointerUp, { signal: viewerEvents.signal });
+
+      window.addEventListener('resize', onWindowResize);
+
+      hideBanner();
+      if (options.useSensors) {
+        startSensors();
+      } else if (isMobile) {
+        showFallbackBanner(options.fallbackReason || 'unavailable');
+      } else if (!desktopHintDismissed) {
+        showBanner('green', DESKTOP_HINT_TEXT);
+      }
+
+      loadPanorama(currentPanoramaIdx);
+      animate();
+    }
+
+    // ---------------------------------------------------------------------
+    // Sensores e fallback para arrastar
+    // ---------------------------------------------------------------------
+
+    function startSensors() {
+      if (window.isSecureContext === false) {
+        showFallbackBanner('insecure');
+        return;
+      }
+      if (typeof window.DeviceOrientationEvent === 'undefined') {
+        showFallbackBanner('unavailable');
+        return;
+      }
+
+      sensorAligned = false;
+      if (controls) {
+        controls.dispose?.();
+        controls = null;
+      }
+      // A permissão já foi pedida pela aplicação (no iOS, dentro do gesto do usuário)
+      controls = new DeviceOrientationControls(camera, { requestPermission: false });
+
+      clearTimeout(sensorTimer);
+      sensorTimer = setTimeout(function() {
+        if (sensorAligned) return;
+        if (controls && controls.deviceOrientation && controls.deviceOrientation.alpha != null) return;
+        showFallbackBanner('timeout');
+      }, SENSOR_WAIT_MS);
+    }
+
+    function showFallbackBanner(reason) {
+      clearTimeout(sensorTimer);
+      sensorTimer = null;
+      sensorAligned = false;
+      if (controls) {
+        controls.dispose?.();
+        controls = null;
+      }
+      showBanner('red', FALLBACK_MESSAGES[reason] || FALLBACK_MESSAGES.unavailable);
+      if (camera) {
+        camera.rotation.set(dragPitch, dragYaw, 0, 'YXZ');
+      }
+    }
+
+    function showBanner(type, text) {
+      viewerBanner.classList.remove('green', 'red');
+      viewerBanner.classList.add(type);
+      viewerBannerText.textContent = text;
+      viewerBannerClose.hidden = type !== 'green';
+      viewerBanner.hidden = false;
+    }
+
+    function hideBanner() {
+      viewerBanner.hidden = true;
+    }
+
+    // ---------------------------------------------------------------------
+    // Arrastar para olhar em volta
+    // ---------------------------------------------------------------------
+
+    function applyDragRotation() {
+      if (!camera || sensorAligned) return;
+      camera.rotation.set(dragPitch, dragYaw, 0, 'YXZ');
+    }
+
+    function onPointerDown(event) {
+      if (!started || sensorAligned || isDragging) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+
+      isDragging = true;
+      dragStart = { id: event.pointerId, x: event.clientX, y: event.clientY };
+      try {
+        renderer.domElement.setPointerCapture(event.pointerId);
+      } catch (err) {
+        // alguns navegadores não suportam captura de ponteiro
+      }
+      collapseHotspots();
+    }
+
+    function onPointerMove(event) {
+      if (!isDragging || sensorAligned || !dragStart || event.pointerId !== dragStart.id) return;
+
+      const height = renderer.domElement.clientHeight || window.innerHeight;
+      if (!height) return;
+      const radPerPx = THREE.MathUtils.degToRad(camera.fov) / height;
+
+      dragYaw += (event.clientX - dragStart.x) * radPerPx;
+      dragPitch = THREE.MathUtils.clamp(
+        dragPitch + (event.clientY - dragStart.y) * radPerPx,
+        -Math.PI / 2,
+        Math.PI / 2
+      );
+      dragStart.x = event.clientX;
+      dragStart.y = event.clientY;
+      applyDragRotation();
+    }
+
+    function onPointerUp(event) {
+      if (!dragStart || event.pointerId !== dragStart.id) return;
+      isDragging = false;
+      dragStart = null;
+    }
+
+    // Carrega (ou troca) o panorama atual sem recriar o renderer/câmera
+    function loadPanorama(idx) {
+      const panorama = panoramas[idx];
+      if (!panorama) return;
+
+      const loadToken = ++panoramaLoadToken;
+
+      imageLoadingSpinner.style.display = 'flex';
+      imageLoadingSpinner.querySelector('.loading-text').textContent = 'Carregando panorama...';
+
+      clearHotspots();
+      removeSky();
 
       // Carregar textura com callback para esconder spinner
       new THREE.TextureLoader().load(
-        panoramas[currentPanoramaIdx].path,
+        panorama.path,
         function(texture) {
-          // onLoad
+          // Ignora carregamentos antigos (troca rápida de panorama)
+          if (!started || loadToken !== panoramaLoadToken) {
+            texture.dispose();
+            return;
+          }
           const material = new THREE.MeshBasicMaterial({ map: texture });
-          sky = new THREE.Mesh(geometry, material);
+          sky = new THREE.Mesh(sphereGeometry, material);
           scene.add(sky);
+          buildHotspots(idx, texture.image);
           imageLoadingSpinner.style.display = 'none';
         },
         function(xhr) {
           // onProgress (opcional, não usado)
         },
         function(err) {
-          // onError
+          if (loadToken !== panoramaLoadToken) return;
           imageLoadingSpinner.querySelector('.loading-text').textContent = 'Erro ao carregar panorama.';
         }
       );
+    }
 
-      // Controls
-      controls = new DeviceOrientationControls(camera);
-
-      window.addEventListener('resize', onWindowResize);
-      animate();
+    function removeSky() {
+      if (!scene || !sky) return;
+      scene.remove(sky);
+      if (sky.material) {
+        if (sky.material.map) sky.material.map.dispose();
+        sky.material.dispose();
+      }
+      sky = null;
     }
 
     function disposePanorama() {
       started = false;
+      panoramaLoadToken++;
+      clearTimeout(sensorTimer);
+      sensorTimer = null;
+      sensorAligned = false;
+      isDragging = false;
+      dragStart = null;
+      clearHotspots();
+      removeSky();
+      hideBanner();
+      startButton.style.display = 'none';
       window.removeEventListener('resize', onWindowResize);
+      if (viewerEvents) {
+        viewerEvents.abort();
+        viewerEvents = null;
+      }
       if (renderer) {
         renderer.dispose?.();
+        try {
+          renderer.forceContextLoss?.();
+        } catch (err) {
+          // contexto já perdido
+        }
         if (renderer.domElement && renderer.domElement.parentNode) {
           renderer.domElement.parentNode.removeChild(renderer.domElement);
         }
         renderer = null;
       }
-      if (scene && sky) {
-        scene.remove(sky);
-        sky.geometry.dispose();
-        sky.material.dispose();
-        sky = null;
+      if (sphereGeometry) {
+        sphereGeometry.dispose();
+        sphereGeometry = null;
       }
-      controls = null;
+      if (controls) {
+        controls.dispose?.();
+        controls = null;
+      }
       camera = null;
       scene = null;
+    }
+
+    // ---------------------------------------------------------------------
+    // Hotspots (pontos de navegação entre panoramas)
+    // ---------------------------------------------------------------------
+
+    function buildHotspots(idx, image) {
+      clearHotspots();
+
+      const panorama = panoramas[idx];
+      if (!panorama || !Array.isArray(panorama.links)) return;
+
+      const imageSize = image && image.width && image.height
+        ? { width: image.width, height: image.height }
+        : null;
+
+      panorama.links.forEach(function(link) {
+        const targetIdx = resolveTarget(link.target);
+        if (targetIdx === -1) {
+          console.warn('Hotspot ignorado: panorama alvo não encontrado ->', link.target);
+          return;
+        }
+        if (targetIdx === idx) return;
+        if (!panoramas[targetIdx].enabled) {
+          console.warn('Hotspot ignorado: panorama alvo desabilitado ->', panoramas[targetIdx].name);
+          return;
+        }
+
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.className = 'hotspot';
+        el.setAttribute('aria-label', 'Ir para ' + panoramas[targetIdx].name);
+
+        const dot = document.createElement('span');
+        dot.className = 'hotspot-dot';
+        dot.textContent = (panoramas[targetIdx].name.trim().charAt(0) || '?').toUpperCase();
+
+        const label = document.createElement('span');
+        label.className = 'hotspot-label';
+
+        const labelName = document.createElement('span');
+        labelName.className = 'hotspot-name';
+        labelName.textContent = panoramas[targetIdx].name;
+
+        const labelHint = document.createElement('span');
+        labelHint.className = 'hotspot-hint';
+        labelHint.textContent = 'Toque para ir';
+
+        label.append(labelName, labelHint);
+        el.append(dot, label);
+
+        el.addEventListener('click', function(event) {
+          event.stopPropagation();
+          if (expandedHotspot === el) {
+            // Segundo toque: navega
+            goToPanorama(targetIdx);
+          } else {
+            // Primeiro toque: expande o nome
+            expandHotspot(el);
+          }
+        });
+
+        hotspotLayer.appendChild(el);
+        hotspots.push({
+          el: el,
+          position: linkToPosition(link, imageSize)
+        });
+      });
+    }
+
+    function clearHotspots() {
+      expandedHotspot = null;
+      hotspots = [];
+      hotspotLayer.replaceChildren();
+    }
+
+    function expandHotspot(el) {
+      if (expandedHotspot === el) return;
+      if (expandedHotspot) expandedHotspot.classList.remove('expanded');
+      expandedHotspot = el;
+      el.classList.add('expanded');
+    }
+
+    function collapseHotspots() {
+      if (!expandedHotspot) return;
+      expandedHotspot.classList.remove('expanded');
+      expandedHotspot = null;
+    }
+
+    function goToPanorama(idx) {
+      if (idx === currentPanoramaIdx || !panoramas[idx]) return;
+      currentPanoramaIdx = idx;
+      panoramaSelect.value = String(idx);
+      loadPanorama(idx);
+    }
+
+    // Aceita índice numérico, nome do panorama ou caminho da imagem
+    function resolveTarget(target) {
+      if (typeof target === 'number') {
+        return Number.isInteger(target) && target >= 0 && target < panoramas.length ? target : -1;
+      }
+      if (typeof target !== 'string') return -1;
+
+      const normalized = target.trim().toLowerCase();
+      return panoramas.findIndex(function(p) {
+        return p.name.trim().toLowerCase() === normalized || p.path === target;
+      });
+    }
+
+    // Valores entre 0 e 1 são coordenadas normalizadas; acima disso, pixels
+    function normalizeAxis(value, size) {
+      if (value >= 0 && value <= 1) return value;
+      return size ? value / size : value;
+    }
+
+    // Converte a posição do link para um ponto 3D na esfera.
+    // - x/y: cartesianas da imagem (0..1 normalizado, 0,0 = topo-esquerda)
+    //        ou em pixels, quando o valor é maior que 1
+    // - yaw/pitch (ou theta/phi): graus (yaw 0 = centro da imagem, pitch 0 = horizonte)
+    function linkToPosition(link, imageSize) {
+      let u, v;
+
+      if (Number.isFinite(link.x) && Number.isFinite(link.y)) {
+        u = normalizeAxis(link.x, imageSize ? imageSize.width : null);
+        v = normalizeAxis(link.y, imageSize ? imageSize.height : null);
+      } else {
+        const yaw = Number.isFinite(link.yaw) ? link.yaw : (Number.isFinite(link.theta) ? link.theta : 0);
+        const pitch = Number.isFinite(link.pitch) ? link.pitch : (Number.isFinite(link.phi) ? link.phi : 0);
+        u = 0.5 + yaw / 360;
+        v = 0.5 - pitch / 180;
+      }
+
+      u = ((u % 1) + 1) % 1;
+      v = Math.max(0, Math.min(1, v));
+
+      const phi = u * Math.PI * 2;
+      const theta = v * Math.PI;
+
+      // Mesma orientação usada pela SphereGeometry invertida
+      return new THREE.Vector3(
+        HOTSPOT_RADIUS * Math.cos(phi) * Math.sin(theta),
+        HOTSPOT_RADIUS * Math.cos(theta),
+        HOTSPOT_RADIUS * Math.sin(phi) * Math.sin(theta)
+      );
+    }
+
+    // Projeta os hotspots 3D na tela e posiciona os botões DOM
+    function updateHotspots() {
+      if (!camera || !renderer) return;
+
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+
+      hotspots.forEach(function(hotspot) {
+        _cameraSpace.copy(hotspot.position).applyMatrix4(camera.matrixWorldInverse);
+
+        // Atrás da câmera
+        if (_cameraSpace.z > -1) {
+          hotspot.el.style.display = 'none';
+          return;
+        }
+
+        _projected.copy(hotspot.position).project(camera);
+
+        if (_projected.z > 1 || Math.abs(_projected.x) > 1.1 || Math.abs(_projected.y) > 1.1) {
+          hotspot.el.style.display = 'none';
+          return;
+        }
+
+        const x = (_projected.x * 0.5 + 0.5) * width;
+        const y = (-_projected.y * 0.5 + 0.5) * height;
+
+        hotspot.el.style.display = 'block';
+        hotspot.el.style.transform = 'translate(' + x + 'px, ' + y + 'px)';
+
+        // Evita que o rótulo saia da tela
+        hotspot.el.classList.toggle('flip-left', x > width * 0.68);
+        hotspot.el.classList.toggle('flip-up', y > height * 0.78);
+      });
     }
 
     function onWindowResize() {
       if (!started || !camera || !renderer) return;
       camera.aspect = window.innerWidth / window.innerHeight;
+      camera.fov = getVerticalFov();
       camera.updateProjectionMatrix();
       renderer.setSize(window.innerWidth, window.innerHeight);
     }
@@ -169,8 +607,29 @@
     function animate() {
       if (!started) return;
       requestAnimationFrame(animate);
-      if (controls) controls.update();
-      if (renderer && scene && camera) renderer.render(scene, camera);
+
+      if (controls) {
+        const hasOrientation = controls.deviceOrientation && controls.deviceOrientation.alpha != null;
+        if (hasOrientation) {
+          if (!sensorAligned) {
+            // Primeiro dado dos sensores: preserva a direção atual para não pular
+            controls.update();
+            controls.alphaOffset = dragYaw - camera.rotation.y;
+            sensorAligned = true;
+            isDragging = false;
+            dragStart = null;
+            clearTimeout(sensorTimer);
+            sensorTimer = null;
+            hideBanner();
+          }
+          controls.update();
+        }
+      }
+
+      if (renderer && scene && camera) {
+        renderer.render(scene, camera);
+        updateHotspots();
+      }
     }
   </script>
 </body>

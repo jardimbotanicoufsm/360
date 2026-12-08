@@ -15,7 +15,7 @@ const _changeEvent = { type: 'change' };
 
 class DeviceOrientationControls extends EventDispatcher {
 
-	constructor( object ) {
+	constructor( object, options = {} ) {
 
 		super();
 
@@ -34,6 +34,10 @@ class DeviceOrientationControls extends EventDispatcher {
 		this.object.rotation.reorder( 'YXZ' );
 
 		this.enabled = true;
+
+		// Quando a permissão já foi tratada pela aplicação, evita pedir de novo
+		// (no iOS o requestPermission precisa acontecer dentro do gesto do usuário).
+		this.requestPermission = options.requestPermission !== false;
 
 		this.deviceOrientation = {};
 		this.screenOrientation = 0;
@@ -72,7 +76,7 @@ class DeviceOrientationControls extends EventDispatcher {
 
 			// iOS 13+
 
-			if ( window.DeviceOrientationEvent !== undefined && typeof window.DeviceOrientationEvent.requestPermission === 'function' ) {
+			if ( scope.requestPermission && window.DeviceOrientationEvent !== undefined && typeof window.DeviceOrientationEvent.requestPermission === 'function' ) {
 
 				window.DeviceOrientationEvent.requestPermission().then( function ( response ) {
 
